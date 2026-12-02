@@ -55,6 +55,9 @@
   .delbtn:hover{color:var(--flag);background:none;}
   .bankname{font-size:10.5px;color:var(--eu);margin-top:3px;max-width:150px;line-height:1.3;}
   .suggest{font-size:11px;color:var(--eu);margin-top:4px;}
+  input.badfield{border-color:var(--flag)!important;background:var(--flag-bg)!important;}
+  input.warnfield{border-color:var(--warn)!important;background:var(--warn-bg)!important;}
+  .suggest .chg{background:#ffe08a;color:var(--ink);padding:0 1px;border-radius:2px;}
   .usebtn{font-size:11px;padding:2px 8px;margin-left:4px;background:var(--eu);border-color:var(--eu);}
   .latinwrap{margin-top:5px;}
   .latinlbl{display:block;font-size:10.5px;color:var(--eu);margin-bottom:2px;}
@@ -190,49 +193,96 @@ function mod97ok(s){
   }
   return rem === 1;
 }
-// Full check. Returns {ok, error, warn, suggestion}.
+// Full check. Returns {ok, error, warn, suggestion}. Every message says WHAT is wrong and WHERE,
+// so the person can compare it with the document or ask the customer about one specific character.
+const charName = ch => /\d/.test(ch) ? `цифрата ${ch}${ch === "0" ? " (нула)" : ""}`
+  : /[A-Z]/.test(ch) ? `буквата ${ch}${ch === "O" ? " (о)" : ch === "I" ? " (и)" : ""}`
+  : ch === " " ? "интервал" : `знака „${ch}"`;
+// "…BGN[O]RAIW" – a few characters either side of position i, the character itself in brackets.
+const ibanCtx = (s, i) => (i > 4 ? "…" : "") + s.slice(Math.max(0, i - 4), i) + "[" + s[i] + "]" + s.slice(i + 1, i + 5) + (i + 5 < s.length ? "…" : "");
+// Cyrillic letters that look exactly like Latin ones – a common cause of "invalid IBAN" when typed on a BG keyboard.
+const CYR_LOOKALIKE = {А:"A",В:"B",Е:"E",К:"K",М:"M",Н:"H",О:"O",Р:"P",С:"C",Т:"T",У:"Y",Х:"X",І:"I",Ј:"J",Ѕ:"S"};
+function ibanKinds(s){
+  const spec = IBAN_SPEC[s.slice(0,2)];
+  if (!spec) return null;
+  const kinds = ["a","a","n","n"];
+  spec[1].match(/\d+[nac]/g).forEach(p => { for (let i = 0; i < parseInt(p); i++) kinds.push(p.slice(-1)); });
+  return kinds;
+}
+const KIND_NAME = {n:"цифра", a:"латинска буква", c:"буква или цифра"};
+const fixText = f => f.changes.map(c => `на ${c.pos + 1}-о място ${ibanCtx(f.from, c.pos)} има ${charName(c.from)}, а трябва ${charName(c.to)}`).join("; ");
 function ibanCheck(raw){
   const s = normalizeIban(raw);
   if (!s) return {ok:false, error:"Липсва IBAN"};
-  if (/[^A-Z0-9]/.test(s)) return {ok:false, error:"IBAN съдържа непозволени символи (само латински букви и цифри)"};
-  if (!/^[A-Z]{2}/.test(s)) return {ok:false, error:"IBAN трябва да започва с двубуквен код на държава (напр. BG, LT)"};
-  if (!/^[A-Z]{2}\d{2}/.test(s)) return {ok:false, error:"След кода на държавата трябват 2 контролни цифри"};
+  const bad = [...s].map((ch, i) => ({ch, i})).filter(x => /[^A-Z0-9]/.test(x.ch));
+  if (bad.length){
+    const cyr = bad.filter(x => CYR_LOOKALIKE[x.ch]);
+    const list = bad.slice(0, 3).map(x => `на ${x.i + 1}-о място ${ibanCtx(s, x.i)}` + (CYR_LOOKALIKE[x.ch] ? ` е кирилско „${x.ch}" вместо латинско ${CYR_LOOKALIKE[x.ch]}` : ` има ${charName(x.ch)}`)).join("; ");
+    let suggestion = "";
+    if (cyr.length === bad.length){
+      const t = [...s].map(ch => CYR_LOOKALIKE[ch] || ch).join("");
+      if (ibanCheck(t).ok) suggestion = t;
+    }
+    return {ok:false, error:`IBAN съдържа непозволен знак – ${list}${cyr.length ? ". Пренапишете тези букви на латиница" : ""}`, suggestion};
+  }
+  if (!/^[A-Z]{2}/.test(s)) return {ok:false, error:`IBAN трябва да започва с двубуквен код на държава (напр. BG), а започва с „${s.slice(0,2)}"`};
+  if (!/^[A-Z]{2}\d{2}/.test(s)) return {ok:false, error:`IBAN: след „${s.slice(0,2)}" трябват 2 цифри (контролното число), а има „${s.slice(2,4)}"`};
   const cc = s.slice(0,2), spec = IBAN_SPEC[cc];
   let warn = "";
   if (spec){
-    if (s.length !== spec[0])
-      return {ok:false, error:`Грешна дължина: IBAN за ${cc} има ${spec[0]} знака, този има ${s.length}`, suggestion: confusionFix(s)};
-    if (!bbanRegex(spec[1]).test(s.slice(4)))
-      return {ok:false, error:`Грешна структура за ${cc}: след ${cc}xx трябват ${spec[2] || bbanText(spec[1])}`, suggestion: confusionFix(s)};
+    if (s.length !== spec[0]){
+      const d = spec[0] - s.length;
+      return {ok:false, error:`IBAN е с ${s.length} знака, а IBAN за ${cc} трябва да е с ${spec[0]} – ` +
+        (d > 0 ? `липсва${d === 1 ? "" : "т"} ${d} знак${d === 1 ? "" : "а"} (вероятно ${d === 1 ? "е изпусната цифра" : "са изпуснати цифри"} при преписването)` : `има ${-d} знак${d === -1 ? "" : "а"} в повече (вероятно ${d === -1 ? "е добавена или повторена цифра" : "са добавени цифри"})`) +
+        ". Сверете IBAN-а с документа или с клиента"};
+    }
+    if (!bbanRegex(spec[1]).test(s.slice(4))){
+      const f = confusionFixInfo(s);
+      if (f) return {ok:false, error:`IBAN: ${fixText(f)}`, suggestion: f.fixed};
+      const kinds = ibanKinds(s);
+      const i = [...s].findIndex((ch, i) => i >= 4 && !new RegExp("^" + BBAN_CLASS[kinds[i]] + "$").test(ch));
+      return {ok:false, error:`IBAN: на ${i + 1}-о място ${ibanCtx(s, i)} има ${charName(s[i])}, а там трябва ${KIND_NAME[kinds[i]]} (формат за ${cc}: ${spec[2] || bbanText(spec[1])})`};
+    }
   } else {
-    if (s.length < 15 || s.length > 34) return {ok:false, error:"Грешна дължина на IBAN"};
-    warn = `Непознат код на държава ${cc} – проверете IBAN-а ръчно`;
+    if (s.length < 15 || s.length > 34) return {ok:false, error:`IBAN е с ${s.length} знака – IBAN е между 15 и 34 знака`};
+    warn = `IBAN: непознат код на държава „${cc}" – проверете IBAN-а ръчно`;
   }
-  if (!mod97ok(s))
-    return {ok:false, error:"Контролната сума не съвпада – вероятно има сгрешена или разменена цифра", suggestion: confusionFix(s)};
+  if (!mod97ok(s)){
+    const f = confusionFixInfo(s);
+    if (f) return {ok:false, error:`IBAN: объркана буква/цифра – ${fixText(f)}`, suggestion: f.fixed};
+    return {ok:false, error:"IBAN е преписан грешно – дължината и форматът са наред, но контролната сума не съвпада, т.е. някоя цифра е сгрешена или две са разменени. Не може да се определи коя – сверете IBAN-а с клиента"};
+  }
   return {ok:true, warn};
 }
 // Suggests a fix only for the classic mix-ups: letter O ↔ zero, letter I/L ↔ one.
-// Letters are swapped only where the country format expects digits, and only if the result passes every check.
-function confusionFix(s){
+// Tries the smallest set of swaps first (1, then 2, then 3) and only suggests a fix if exactly one
+// candidate of that size passes every check – so a lucky checksum match can't produce a wrong suggestion.
+function confusionFixInfo(s){
   const spec = IBAN_SPEC[s.slice(0,2)];
-  if (!spec) return "";
-  // Build the expected character class for every position.
-  const kinds = ["a","a","n","n"];
-  spec[1].match(/\d+[nac]/g).forEach(p => { for (let i = 0; i < parseInt(p); i++) kinds.push(p.slice(-1)); });
-  // First pass: only positions that must be digits/letters. Second pass: also mixed positions,
-  // where account numbers are in practice nearly always digits. The checksum guards both.
-  for (const fixMixed of [false, true]){
-    const fixed = [...s].map((ch, i) => {
-      const k = kinds[i];
-      if (k === "n" || (fixMixed && k === "c")){ if (ch === "O") return "0"; if (ch === "I" || ch === "L") return "1"; }
-      if (k === "a"){ if (ch === "0") return "O"; if (ch === "1") return "I"; }
-      return ch;
-    }).join("");
-    if (fixed !== s && fixed.length === spec[0] && bbanRegex(spec[1]).test(fixed.slice(4)) && mod97ok(fixed)) return fixed;
+  const kinds = ibanKinds(s);
+  if (!spec || !kinds || s.length !== spec[0]) return null;
+  const cand = [];
+  [...s].forEach((ch, i) => {
+    const k = kinds[i];
+    if (k === "n" || k === "c"){ if (ch === "O") cand.push({pos:i, from:ch, to:"0"}); if (ch === "I" || ch === "L") cand.push({pos:i, from:ch, to:"1"}); }
+    if (k === "a"){ if (ch === "0") cand.push({pos:i, from:ch, to:"O"}); if (ch === "1") cand.push({pos:i, from:ch, to:"I"}); }
+  });
+  if (!cand.length || cand.length > 12) return null;
+  const apply = set => { const a = [...s]; set.forEach(c => a[c.pos] = c.to); return a.join(""); };
+  const passes = t => bbanRegex(spec[1]).test(t.slice(4)) && mod97ok(t);
+  const subsets = (arr, k, start = 0, acc = [], out = []) => {
+    if (acc.length === k){ out.push(acc.slice()); return out; }
+    for (let i = start; i < arr.length; i++){ acc.push(arr[i]); subsets(arr, k, i + 1, acc, out); acc.pop(); }
+    return out;
+  };
+  for (let k = 1; k <= Math.min(3, cand.length); k++){
+    const hits = subsets(cand, k).filter(set => passes(apply(set)));
+    if (hits.length === 1) return {from: s, fixed: apply(hits[0]), changes: hits[0]};
+    if (hits.length > 1) return null;   // ambiguous – better no suggestion than a wrong one
   }
-  return "";
+  return null;
 }
+const confusionFix = s => (confusionFixInfo(s) || {}).fixed || "";
 const ibanValid = iban => ibanCheck(iban).ok;
 const BIC_FMT = /^[A-Z]{6}[A-Z0-9]{2}([A-Z0-9]{3})?$/;
 
@@ -567,45 +617,45 @@ const cleanBic = s => (s||"").toUpperCase().replace(/\s/g, "");
 function problems(r){
   const p = [];
   const foreign = r.iban && !isBG(r.iban);
-  if (!sanitizeField(r.name)) p.push({block:true, label:"Липсва име"});
+  if (!sanitizeField(r.name)) p.push({block:true, field:"name", label:"Липсва име"});
   else if (foreign){
-    if (hasCyrillic(r.nameLatin)) p.push({block:true, label:"Името на латиница съдържа кирилица"});
-    else if (!latinName(r)) p.push({block:true, label:"Липсва име на латиница"});
+    if (hasCyrillic(r.nameLatin)) p.push({block:true, field:"nameLatin", label:"Името на латиница съдържа кирилица"});
+    else if (!latinName(r)) p.push({block:true, field:"nameLatin", label:"Липсва име на латиница"});
   }
   if ((r.extraIbans || []).length)
-    p.push({block:true, label:`В блока има още ${r.extraIbans.length} IBAN (${r.extraIbans.join(", ")}) – вероятно две лица са слети. Проверете документа; редакция на IBAN или сумата маха тази спирка`});
+    p.push({block:true, field:"iban", label:`В блока има още ${r.extraIbans.length} IBAN (${r.extraIbans.join(", ")}) – вероятно две лица са слети. Проверете документа; редакция на IBAN или сумата маха тази спирка`});
   const ic = ibanCheck(r.iban);
-  if (!ic.ok) p.push({block:true, label:ic.error, suggestion:ic.suggestion});
-  else if (ic.warn) p.push({block:false, label:ic.warn});
-  if (r.amount === null || !(r.amount > 0)) p.push({block:true, label:"Липсва сума"});
-  else if (r.amountWhole) p.push({block:false, label:`Сумата е разчетена като цяло число (${fmtAmount(r.amount)}) – проверете`});
+  if (!ic.ok) p.push({block:true, field:"iban", label:ic.error, suggestion:ic.suggestion});
+  else if (ic.warn) p.push({block:false, field:"iban", label:ic.warn});
+  if (r.amount === null || !(r.amount > 0)) p.push({block:true, field:"amount", label:"Липсва сума"});
+  else if (r.amountWhole) p.push({block:false, field:"amount", label:`Сумата е разчетена като цяло число (${fmtAmount(r.amount)}) – проверете`});
   if (r.amount > HIGH_AMOUNT && r.amount < 15000)
-    p.push({block:false, label:`Сума над ${HIGH_AMOUNT} EUR – проверете дали е правилна`});
+    p.push({block:false, field:"amount", label:`Сума над ${HIGH_AMOUNT} EUR – проверете дали е правилна`});
   else if (r.amount >= 15000){
     const d = foreign ? swiftField(r.decl) : sanitizeField(r.decl);
-    if (!d) p.push({block:true, label:"Сума ≥ 15 000 EUR – попълнете декларация за произход"});
+    if (!d) p.push({block:true, field:"decl", label:"Сума ≥ 15 000 EUR – попълнете декларация за произход"});
   }
   const reasonLen = (foreign ? swiftField(r.reason, 35) : sanitizeField(r.reason, 35)).length;
-  if (reasonLen < 2) p.push({block:true, label:"Основанието трябва да е поне 2 символа"});
+  if (reasonLen < 2) p.push({block:true, field:"reason", label:"Основанието трябва да е поне 2 символа"});
   const reasonFullLen = (foreign ? swiftField(r.reason) : sanitizeField(r.reason)).length;
-  if (reasonFullLen > 35) p.push({block:false, label:`Основанието е ${reasonFullLen} знака – ще бъде отрязано до 35`});
+  if (reasonFullLen > 35) p.push({block:false, field:"reason", label:`Основанието е ${reasonFullLen} знака – ще бъде отрязано до 35`});
   if (!r.reasonManual && (r.rawLines || []).length && (r.reasonFull || "").trim() === "Сторно")
-    p.push({block:false, label:"Не е намерен номер на връщане – проверете основанието"});
+    p.push({block:false, field:"reason", label:"Не е намерен номер на връщане – проверете основанието"});
   const bic = cleanBic(r.bic);
   if (!bic){
     p.push(foreign
-      ? {block:false, label:"Непозната банка – няма BIC. Въведете го веднъж и ще се попълва автоматично (ОББ може да го попълни и сама по IBAN)"}
-      : {block:true, label:"Липсва BIC"});
+      ? {block:false, field:"bic", label:"Непозната банка – няма BIC. Въведете го веднъж и ще се попълва автоматично (ОББ може да го попълни и сама по IBAN)"}
+      : {block:true, field:"bic", label:"Липсва BIC"});
   } else if (!BIC_FMT.test(bic)){
-    p.push({block:true, label:"Невалиден BIC (8 или 11 знака)"});
+    p.push({block:true, field:"bic", label:"Невалиден BIC (8 или 11 знака)"});
   } else if (bicIsGuess(r.iban, bic)){
-    p.push({block:false, label:"Непознат код на банка – BIC е предположен, проверете го"});
+    p.push({block:false, field:"bic", label:"Непознат код на банка – BIC е предположен, проверете го"});
   }
   if (foreign && (!swiftField(r.bankName) || !swiftField(r.bankAddr) || !swiftField(r.bankCity)))
-    p.push({block:true, label:"Попълнете банката на получателя: име, адрес и град (запомнят се за тази банка)"});
+    p.push({block:true, field:"bankName", label:"Попълнете банката на получателя: име, адрес и град (запомнят се за тази банка)"});
   if (foreign && !isEEA(r.iban)){
     if (!swiftField(r.adr1) || !swiftField(r.adr3) || !/^[A-Z]{2}$/.test((r.adr2||"").toUpperCase()))
-      p.push({block:true, label:"Извън ЕС/ЕИП – нужен е адрес (улица, град, държава)"});
+      p.push({block:true, field:"adr1", label:"Извън ЕС/ЕИП – нужен е адрес (улица, град, държава)"});
   }
   return p;
 }
@@ -693,7 +743,7 @@ function render(focusRec){
       <td class="iban"><input data-f="iban" placeholder="IBAN" value="${escapeHtml(rec.iban)}"><div class="suggest hidden"></div></td>
       <td class="bic"><input data-f="bic" placeholder="BIC" value="${escapeHtml(rec.bic)}"></td>
       <td class="amount">
-        <input data-f="amount" placeholder="0.00" title="Може да въведете 9, 9.5, 9,5 – форматира се до 9.50" value="${fmtAmount(rec.amount)}">
+        <input data-f="amount" placeholder="0.00" data-tip="Може да въведете 9, 9.5, 9,5 – форматира се до 9.50" title="Може да въведете 9, 9.5, 9,5 – форматира се до 9.50" value="${fmtAmount(rec.amount)}">
         <input data-f="decl" class="sub decl" maxlength="50" placeholder="Декларация за произход на средствата" value="${escapeHtml(rec.decl)}">
       </td>
       <td class="reason"><input data-f="reason" value="${escapeHtml(rec.reason)}"></td>
@@ -724,11 +774,22 @@ function render(focusRec){
       const probEl = tr.querySelector(".prob");
       probEl.textContent = p.map(x => x.label).join(" · ");
       probEl.className = "prob" + (p.some(x => x.block) ? "" : " soft");
+      // Outline the input each problem is about (red = stops the row, yellow = warning only).
+      tr.querySelectorAll("input[data-f]").forEach(inp => {
+        const mine = p.filter(x => x.field === inp.dataset.f);
+        inp.classList.toggle("badfield", mine.some(x => x.block));
+        inp.classList.toggle("warnfield", mine.length > 0 && !mine.some(x => x.block));
+        inp.title = mine.map(x => x.label).join("\n") || inp.dataset.tip || "";
+      });
       tr.querySelector(".type").innerHTML = typeBadge(rec);
       const sug = (p.find(x => x.suggestion) || {}).suggestion;
       const sugEl = tr.querySelector(".suggest");
       sugEl.classList.toggle("hidden", !sug);
-      if (sug) sugEl.innerHTML = `Може би: <b>${escapeHtml(sug)}</b> <button class="usebtn" type="button">Използвай</button>`;
+      if (sug){
+        const cur = normalizeIban(rec.iban);
+        const shown = [...sug].map((ch, i) => ch !== cur[i] ? `<span class="chg">${escapeHtml(ch)}</span>` : escapeHtml(ch)).join("");
+        sugEl.innerHTML = `Правилният IBAN вероятно е: <b>${shown}</b> <button class="usebtn" type="button">Използвай</button>`;
+      }
       tr.querySelector(".latinwrap").classList.toggle("hidden", !(rec.iban && !isBG(rec.iban)));
       const foreign = !!(rec.iban && !isBG(rec.iban));
       const needsAddr = foreign && !isEEA(rec.iban);
