@@ -399,7 +399,10 @@ function parseAmount(s){
 // Refunds above this amount get a yellow "check" warning (still exported). Change the number here if needed.
 const HIGH_AMOUNT = 100;
 const fmtAmount = v => v === null || v === undefined ? "" : v.toFixed(2);
-const NAME_LINE_RE = /^[A-Za-zА-Яа-яЁёЇїІіЙй\-\.\s]{3,}$/;
+// A name line: letters in any alphabet (Bulgarian, English, etc.) plus spaces, dots, apostrophes and
+// every kind of dash, e.g. "Ани Христова Михайлова – Иванова" (en dash), "O'Brien", "Иванова-Петрова".
+// Must contain at least 2 letters. Lines with digits or an IBAN are never names (see isNameLine).
+const NAME_LINE_RE = /^(?=(?:.*\p{L}){2})[\p{L}\p{M}\s.'’`\-‐‑‒–—]{3,}$/u;
 const DATE_RE = /\d{1,2}\.\d{1,2}\.\d{2,4}\s*г?\.?/gi;
 // Finds an IBAN in a line (spaces inside it allowed, optional "IBAN:" before it) and returns it
 // together with whatever else is on the line. The match is cut to the country's IBAN length, so a
@@ -494,9 +497,13 @@ function parseRecords(lines){
   }
   if (cur) records.push(cur);
   // A block can contain several IBAN lines (corrected or repeated). Use the first valid one.
+  // Two DIFFERENT valid IBANs in one block almost always means two people were merged because the
+  // second person's name wasn't recognised – the row is stopped until someone checks it.
   for (const rec of records){
     const list = rec.ibans || [];
     rec.iban = list.find(ibanValid) || list[0] || "";
+    const validDistinct = [...new Set(list.filter(ibanValid))];
+    rec.extraIbans = validDistinct.filter(x => x !== rec.iban);
     delete rec.ibans;
   }
 
@@ -565,6 +572,8 @@ function problems(r){
     if (hasCyrillic(r.nameLatin)) p.push({block:true, label:"Името на латиница съдържа кирилица"});
     else if (!latinName(r)) p.push({block:true, label:"Липсва име на латиница"});
   }
+  if ((r.extraIbans || []).length)
+    p.push({block:true, label:`В блока има още ${r.extraIbans.length} IBAN (${r.extraIbans.join(", ")}) – вероятно две лица са слети. Проверете документа; редакция на IBAN или сумата маха тази спирка`});
   const ic = ibanCheck(r.iban);
   if (!ic.ok) p.push({block:true, label:ic.error, suggestion:ic.suggestion});
   else if (ic.warn) p.push({block:false, label:ic.warn});
@@ -759,6 +768,7 @@ function render(focusRec){
     tr.querySelectorAll("input[data-f]").forEach(inp => {
       inp.addEventListener("input", () => {
         const f = inp.dataset.f;
+        if (f === "amount" || f === "iban") rec.extraIbans = [];   // the user has looked at this row
         if (f === "amount"){ rec.amount = parseAmount(inp.value); rec.amountWhole = false; }
         else if (f === "iban"){
           rec.iban = normalizeIban(inp.value);
