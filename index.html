@@ -232,9 +232,12 @@ function ibanCheck(raw){
   if (spec){
     if (s.length !== spec[0]){
       const d = spec[0] - s.length;
+      // One character too many: if removing exactly one character gives a valid IBAN, suggest it.
+      const fix = d === -1 ? extraCharFix(s) : null;
       return {ok:false, error:`IBAN е с ${s.length} знака, а IBAN за ${cc} трябва да е с ${spec[0]} – ` +
         (d > 0 ? `липсва${d === 1 ? "" : "т"} ${d} знак${d === 1 ? "" : "а"} (вероятно ${d === 1 ? "е изпусната цифра" : "са изпуснати цифри"} при преписването)` : `има ${-d} знак${d === -1 ? "" : "а"} в повече (вероятно ${d === -1 ? "е добавена или повторена цифра" : "са добавени цифри"})`) +
-        ". Сверете IBAN-а с документа или с клиента"};
+        (fix ? `. Ако се махне ${charName(s[fix.pos])} на ${fix.pos + 1}-о място ${ibanCtx(s, fix.pos)}, IBAN-ът е валиден – потвърдете с клиента преди плащане` : ". Сверете IBAN-а с документа или с клиента"),
+        suggestion: fix ? fix.fixed : ""};
     }
     if (!bbanRegex(spec[1]).test(s.slice(4))){
       const f = confusionFixInfo(s);
@@ -283,6 +286,20 @@ function confusionFixInfo(s){
   return null;
 }
 const confusionFix = s => (confusionFixInfo(s) || {}).fixed || "";
+// IBAN with one character too many (e.g. a doubled or stray digit): tries removing each character
+// after the check digits. Suggests a fix only if exactly ONE distinct result passes format + checksum.
+function extraCharFix(s){
+  const spec = IBAN_SPEC[s.slice(0,2)];
+  if (!spec || s.length !== spec[0] + 1) return null;
+  const hits = new Map();
+  for (let i = 4; i < s.length; i++){
+    const t = s.slice(0, i) + s.slice(i + 1);
+    if (bbanRegex(spec[1]).test(t.slice(4)) && mod97ok(t) && !hits.has(t)) hits.set(t, i);
+  }
+  if (hits.size !== 1) return null;   // none or ambiguous – better no suggestion than a wrong one
+  const [fixed, pos] = [...hits][0];
+  return {fixed, pos};
+}
 const ibanValid = iban => ibanCheck(iban).ok;
 const BIC_FMT = /^[A-Z]{6}[A-Z0-9]{2}([A-Z0-9]{3})?$/;
 
@@ -454,23 +471,58 @@ const fmtAmount = v => v === null || v === undefined ? "" : v.toFixed(2);
 // Must contain at least 2 letters. Lines with digits or an IBAN are never names (see isNameLine).
 const NAME_LINE_RE = /^(?=(?:.*\p{L}){2})[\p{L}\p{M}\s.'’`\-‐‑‒–—]{3,}$/u;
 const DATE_RE = /\d{1,2}\.\d{1,2}\.\d{2,4}\s*г?\.?/gi;
-// Finds an IBAN in a line (spaces inside it allowed, optional "IBAN:" before it) and returns it
-// together with whatever else is on the line. The match is cut to the country's IBAN length, so a
-// number written right after the IBAN (e.g. the return order number) is not glued onto it.
-const IBAN_IN_LINE_RE = /(?<![A-Z0-9])(IBAN:?)?([A-Z]{2}\d{2}[A-Z0-9]{10,})/i;
+// Finds an IBAN in a line and returns it together with whatever else is on the line.
+// Allowed inside the IBAN: spaces, dashes ("BG58-STSA-9300-…"), an "IBAN:" before it, and Cyrillic
+// letters that look like Latin ones (typed on a Bulgarian keyboard) – these are converted to Latin.
+// The match is cut to the country's IBAN length, so a number written after the IBAN is not glued onto it.
+const IBAN_GAP = /[\s\-‐‑‒–—]/;
+const CYR_IBAN = "АВЕКМНОРСТУХавекмнорстух";   // Cyrillic letters with a Latin twin
+const IBAN_IN_LINE_RE = new RegExp(`(?<![A-Z0-9])(IBAN:?)?([A-Z${CYR_IBAN}]{2}\\d{2}[A-Z0-9${CYR_IBAN}]{10,})`, "i");
+const CYR_IBAN_RE = new RegExp(`[${CYR_IBAN}]`);
 function findIban(line){
   const pos = []; let s = "";
-  for (let i = 0; i < line.length; i++) if (!/\s/.test(line[i])){ pos.push(i); s += line[i]; }
+  for (let i = 0; i < line.length; i++) if (!IBAN_GAP.test(line[i])){ pos.push(i); s += line[i]; }
   const m = s.match(IBAN_IN_LINE_RE);
   if (!m) return null;
-  let iban = m[2].toUpperCase();
-  const spec = IBAN_SPEC[iban.slice(0,2)];
+  const start = m.index + (m[1] ? m[1].length : 0);   // index in s where the IBAN itself starts
+  let raw = m[2];
+  const spec = IBAN_SPEC[toLatinIban(raw).slice(0,2)];
   const maxLen = spec ? spec[0] : 34;
-  if (iban.length > maxLen) iban = iban.slice(0, maxLen);
-  if (iban.length < 15) return null;
-  const end = pos[m.index + (m[1] ? m[1].length : 0) + iban.length - 1] + 1;
+  if (raw.length > maxLen){
+    // How many characters after the expected end are written right next to it, with no space or dash?
+    // "BG58STSA93000020855210 10.25" → 0 (the amount is a separate word: cut it off)
+    // "BG73STSA793000025389981"      → 1 (a typo inside the IBAN: keep it, so the row is stopped with
+    //                                    "1 character too many" instead of the stray digit landing in the reason)
+    // "BG74UNCR…53433100086398…"     → 11 (a return order number glued on: cut it off)
+    let glued = 0;
+    while (start + maxLen + glued < start + raw.length &&
+           pos[start + maxLen + glued] === pos[start + maxLen + glued - 1] + 1 &&
+           /[A-Z0-9]/i.test(raw[maxLen + glued])) glued++;
+    raw = raw.slice(0, glued > 0 && glued < 6 ? maxLen + glued : maxLen);
+  }
+  if (raw.length < 15) return null;
+  const iban = toLatinIban(raw);
+  const end = pos[start + raw.length - 1] + 1;
   const rest = (line.slice(0, pos[m.index]) + " " + line.slice(end)).replace(/\s+/g, " ").trim();
-  return {iban, rest};
+  return CYR_IBAN_RE.test(raw) ? {iban, rest, fixedFrom: raw.toUpperCase()} : {iban, rest};
+}
+// Cyrillic look-alikes → Latin. For Bulgarian IBANs the bank code is also checked: Cyrillic "С" looks
+// like Latin C, but in "СТСА" (ДСК Банк typed on a Bulgarian keyboard) it stands for S → STSA.
+// The C→S swap is made only if it turns the code into a known Bulgarian bank.
+function toLatinIban(raw){
+  let s = [...raw.toUpperCase()].map(ch => CYR_LOOKALIKE[ch] || ch).join("");
+  if (s.startsWith("BG") && CYR_IBAN_RE.test(raw)){
+    const code = s.slice(4, 8);
+    if (!BIC_TABLE[code]){
+      // Try every combination of C→S in the 4-letter bank code; use the first that is a known bank.
+      const cs = [...code].map((ch, i) => ch === "C" ? i : -1).filter(i => i >= 0);
+      for (let mask = 1; mask < (1 << cs.length); mask++){
+        const t = [...code]; cs.forEach((i, b) => { if (mask & (1 << b)) t[i] = "S"; });
+        if (BIC_TABLE[t.join("")]){ s = s.slice(0, 4) + t.join("") + s.slice(8); break; }
+      }
+    }
+  }
+  return s;
 }
 const hasIban = line => !!findIban(line);
 // The line without its IBAN (unchanged if there is none).
@@ -489,7 +541,9 @@ function buildReason(rec){
     const rest = withoutIban(line);
     if (!rest || (rec.amountLines || []).includes(rest)) continue;
     for (const tok of leftoverText(rest).split(/[\s,;]+/)){
-      const id = tok.replace(/^[№#]+/, "");
+      // "№123", "#123", "СТР35100139474", "No.123" → just the number
+      let id = tok.replace(/^[№#]+/, "");
+      if (/^[\p{L}.№#]+\d+$/u.test(id)) id = id.replace(/^[\p{L}.№#]+/u, "");
       if (/\d/.test(id) && !ids.includes(id)) ids.push(id);
     }
   }
@@ -498,15 +552,39 @@ function buildReason(rec){
 async function extractParagraphs(file){
   const zip = await JSZip.loadAsync(await file.arrayBuffer());
   const xml = await zip.file("word/document.xml").async("string");
+  return paragraphsFromXml(xml);
+}
+// Every paragraph AND every line break inside a paragraph (Shift+Enter in Word = <w:br/>, also <w:cr/>)
+// becomes its own line. Tabs become spaces. Without this, a person typed with Shift+Enter turns into one
+// long line (name + IBAN + number + amount) and is either dropped or merged into the person above.
+function paragraphsFromXml(xml){
   const doc = new DOMParser().parseFromString(xml, "application/xml");
-  return Array.from(doc.getElementsByTagName("w:p"))
-    .map(p => Array.from(p.getElementsByTagName("w:t")).map(r => r.textContent).join("").replace(/\s+/g, " ").trim())
-    .filter(l => l.length > 0);
+  const lines = [];
+  for (const p of Array.from(doc.getElementsByTagName("w:p"))){
+    let cur = "";
+    for (const el of Array.from(p.getElementsByTagName("*"))){
+      if (el.nodeName === "w:t") cur += el.textContent;
+      else if (el.nodeName === "w:tab") cur += " ";
+      else if (el.nodeName === "w:br" || el.nodeName === "w:cr"){ lines.push(cur); cur = ""; }
+    }
+    lines.push(cur);
+  }
+  return lines.map(l => l.replace(/\s+/g, " ").trim()).filter(l => l.length > 0);
 }
 function isNameLine(line){
   if (hasIban(line)) return false;
   if (/\d/.test(line)) return false;
   return NAME_LINE_RE.test(line);
+}
+// "Име Фамилия BG12…" or "Име ФамилияBG12…" → {name, rest}. Only if everything before the IBAN is a
+// valid name (letters, at least 2 words' worth) – otherwise null.
+function nameBeforeIban(line){
+  const m = line.match(/(?<![A-Z0-9])(?:IBAN:?\s*)?[A-Z]{2}\s?\d{2}/i);
+  if (!m || !m.index) return null;
+  const name = line.slice(0, m.index).replace(/[\s,;:–—-]+$/, "").trim();
+  if (!isNameLine(name) || !/\s/.test(name)) return null;
+  const rest = line.slice(m.index).trim();
+  return findIban(rest) ? {name, rest} : null;
 }
 function defaultCountry(iban){
   return (iban && !isBG(iban) && !isEEA(iban)) ? ibanCountry(iban) : "";
@@ -534,16 +612,29 @@ function parseRecords(lines){
   const records = [];
   let cur = null;
   for (const raw of lines){
-    const line = raw.trim();
+    let line = raw.trim();
     if (isNameLine(line)){
       if (cur) records.push(cur);
       cur = {name: line, iban:"", amount:null, reason:"", rawLines:[]};
       continue;
     }
-    if (!cur) continue;
+    // Name and IBAN on the same line ("Мария Иванова BG12UNCR... 3310008 12.50"): the text before the
+    // IBAN is a name, so a new person starts here and the rest of the line belongs to them.
+    const lead = nameBeforeIban(line);
+    if (lead){
+      if (cur) records.push(cur);
+      cur = {name: lead.name, iban:"", amount:null, reason:"", rawLines:[]};
+      line = lead.rest;
+    }
+    // Lines before the first recognised name used to be dropped silently. Keep them as a row without
+    // a name – it is stopped ("Липсва име") so someone sees it and can fill in the name.
+    if (!cur) cur = {name:"", iban:"", amount:null, reason:"", rawLines:[]};
     cur.rawLines.push(line);
     const f = findIban(line);
-    if (f) (cur.ibans = cur.ibans || []).push(f.iban);
+    if (f){
+      (cur.ibans = cur.ibans || []).push(f.iban);
+      if (f.fixedFrom) (cur.ibanFixes = cur.ibanFixes || {})[f.iban] = f.fixedFrom;
+    }
   }
   if (cur) records.push(cur);
   // A block can contain several IBAN lines (corrected or repeated). Use the first valid one.
@@ -554,7 +645,10 @@ function parseRecords(lines){
     rec.iban = list.find(ibanValid) || list[0] || "";
     const validDistinct = [...new Set(list.filter(ibanValid))];
     rec.extraIbans = validDistinct.filter(x => x !== rec.iban);
-    delete rec.ibans;
+    // IBAN typed with Cyrillic letters and converted automatically: remember it for a warning.
+    rec.ibanFixedFrom = (rec.ibanFixes || {})[rec.iban] || "";
+    rec.ibanAuto = rec.iban;
+    delete rec.ibans; delete rec.ibanFixes;
   }
 
   for (const rec of records){
@@ -624,6 +718,16 @@ function problems(r){
   }
   if ((r.extraIbans || []).length)
     p.push({block:true, field:"iban", label:`В блока има още ${r.extraIbans.length} IBAN (${r.extraIbans.join(", ")}) – вероятно две лица са слети. Проверете документа; редакция на IBAN или сумата маха тази спирка`});
+  // Same IBAN on another row: often two separate returns (fine), sometimes the same refund twice.
+  // Warning only – the row is still exported.
+  const myIban = normalizeIban(r.iban);
+  if (myIban){
+    const others = RECORDS.filter(o => o !== r && !o.excluded && normalizeIban(o.iban) === myIban);
+    if (others.length && !r.excluded)
+      p.push({block:false, field:"iban", label:`Същият IBAN е и на още ${others.length} ред(а) (${others.map(o => fmtAmount(o.amount) + " EUR").join(", ")}) – проверете дали не е двойно плащане`});
+  }
+  if (r.ibanFixedFrom && normalizeIban(r.iban) === r.ibanAuto)
+    p.push({block:false, field:"iban", label:`В документа IBAN-ът е написан с кирилски букви („${r.ibanFixedFrom}") – преписан е автоматично на латиница. Проверете го`});
   const ic = ibanCheck(r.iban);
   if (!ic.ok) p.push({block:true, field:"iban", label:ic.error, suggestion:ic.suggestion});
   else if (ic.warn) p.push({block:false, field:"iban", label:ic.warn});
@@ -688,6 +792,8 @@ function typeBadge(r){
 const outRows = () => RECORDS.filter(r => !exportable(r));
 
 function renderSummary(){
+  // Warnings can depend on other rows (same IBAN twice), so every row is re-checked after any change.
+  document.querySelectorAll("#tbody tr").forEach(tr => tr._refresh && tr._refresh());
   const bg = activeBg(), eu = activeEu();
   const blocked = RECORDS.filter(r => !r.excluded && isBlocked(r)).length;
   const excluded = RECORDS.filter(r => r.excluded).length;
@@ -787,7 +893,13 @@ function render(focusRec){
       sugEl.classList.toggle("hidden", !sug);
       if (sug){
         const cur = normalizeIban(rec.iban);
-        const shown = [...sug].map((ch, i) => ch !== cur[i] ? `<span class="chg">${escapeHtml(ch)}</span>` : escapeHtml(ch)).join("");
+        // Same length: highlight the changed characters. One character removed: highlight the spot where it was.
+        let shown;
+        if (sug.length === cur.length) shown = [...sug].map((ch, i) => ch !== cur[i] ? `<span class="chg">${escapeHtml(ch)}</span>` : escapeHtml(ch)).join("");
+        else {
+          let k = 0; while (k < sug.length && sug[k] === cur[k]) k++;
+          shown = escapeHtml(sug.slice(0, k)) + `<span class="chg" title="тук е махнат „${escapeHtml(cur[k] || "")}"">|</span>` + escapeHtml(sug.slice(k));
+        }
         sugEl.innerHTML = `Правилният IBAN вероятно е: <b>${shown}</b> <button class="usebtn" type="button">Използвай</button>`;
       }
       tr.querySelector(".latinwrap").classList.toggle("hidden", !(rec.iban && !isBG(rec.iban)));
